@@ -144,6 +144,26 @@ class KGTCStore:
         A = A / (A.sum(dim=0, keepdim=True) + eps)     # SparseMax over macro
         # A: [Bm, T_c]  (each token's absorption weights sum to 1 over macro)
 
+        # --- bootstrap for empty voxels -------------------------------------------------
+        # A zero key gives normalize(0)=0 -> cosine affinity 0 -> relu(0-threshold)=0, so an
+        # empty voxel can NEVER be selected and the store stays a zero fixed point forever
+        # (measured: max|macro_K|=0, macro_cnt=0, 0 active voxels after 150 frames).
+        # Give each empty voxel its positionally-nearest token so the first write happens.
+        empty_mask = (self.macro_cnt <= 0)
+        n_empty = int(empty_mask.sum().item())
+        if n_empty > 0 and T_c > 0:
+            if pos_c is not None:
+                d2 = ((self.macro_pos[empty_mask].unsqueeze(1) - pos_c.unsqueeze(0)) ** 2).sum(-1)
+                nn = d2.argmin(dim=1)                       # nearest token per empty voxel
+                assign = torch.zeros(n_empty, T_c, device=self.device)
+                assign[torch.arange(n_empty, device=self.device), nn] = 1.0
+            else:
+                assign = torch.full((n_empty, T_c), 1.0 / T_c, device=self.device)
+            A = A.clone()
+            A[empty_mask] = assign
+            A = A / (A.sum(dim=0, keepdim=True) + eps)      # keep per-token mass = 1
+        # --------------------------------------------------------------------------------
+
         # adaptive capacity gate (EMA)
         alpha = self.alpha_scale * 0.5                  # fixed gate (sig(0)=0.5)
         upd_K = torch.einsum('mt,tld->mld', A, K_c)     # [Bm, L, D]

@@ -152,24 +152,29 @@ class KGTCStore:
         empty_mask = (self.macro_cnt <= 0)
         n_empty = int(empty_mask.sum().item())
         if n_empty > 0 and T_c > 0:
-            if pos_c is not None:
-                d2 = ((self.macro_pos[empty_mask].unsqueeze(1) - pos_c.unsqueeze(0)) ** 2).sum(-1)
-                nn = d2.argmin(dim=1)                       # nearest token per empty voxel
-                assign = torch.zeros(n_empty, T_c, device=self.device)
-                assign[torch.arange(n_empty, device=self.device), nn] = 1.0
-            else:
-                assign = torch.full((n_empty, T_c), 1.0 / T_c, device=self.device)
+            # Assign each TOKEN to its nearest empty voxel (mass 1 per token). Doing it the
+            # other way round splits one token across ~1024 voxels, leaving |macro_K| ~1e-4 --
+            # measured 3.07e-4, i.e. 300x too small to influence the model.
             A = A.clone()
-            A[empty_mask] = assign
-            A = A / (A.sum(dim=0, keepdim=True) + eps)      # keep per-token mass = 1
+            A[empty_mask] = 0.0
+            if pos_c is not None:
+                idx_e = torch.nonzero(empty_mask, as_tuple=False).squeeze(1)
+                d2 = ((pos_c.unsqueeze(1) - self.macro_pos[idx_e].unsqueeze(0)) ** 2).sum(-1)
+                nn = d2.argmin(dim=1)                        # nearest empty voxel per token
+                A[idx_e[nn], torch.arange(T_c, device=self.device)] = 1.0
+            else:
+                idx_e = torch.nonzero(empty_mask, as_tuple=False).squeeze(1)[:T_c]
+                A[idx_e, torch.arange(len(idx_e), device=self.device)] = 1.0
+            A = A / (A.sum(dim=0, keepdim=True) + eps)
         # --------------------------------------------------------------------------------
 
         # adaptive capacity gate (EMA)
         alpha = self.alpha_scale * 0.5                  # fixed gate (sig(0)=0.5)
         upd_K = torch.einsum('mt,tld->mld', A, K_c)     # [Bm, L, D]
         upd_V = torch.einsum('mt,tld->mld', A, V_c)
-        self.macro_K = (1 - alpha) * self.macro_K + alpha * upd_K
-        self.macro_V = (1 - alpha) * self.macro_V + alpha * upd_V
+        fresh = (self.macro_cnt <= 0).view(-1, 1, 1)
+        self.macro_K = torch.where(fresh, upd_K, (1 - alpha) * self.macro_K + alpha * upd_K)
+        self.macro_V = torch.where(fresh, upd_V, (1 - alpha) * self.macro_V + alpha * upd_V)
         if pos_c is not None:
             upd_pos = torch.einsum('mt,td->md', A, pos_c)  # [Bm,3]
             self.macro_pos = (1 - alpha) * self.macro_pos + alpha * upd_pos

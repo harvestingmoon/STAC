@@ -173,8 +173,13 @@ class KGTCStore:
         upd_K = torch.einsum('mt,tld->mld', A, K_c)     # [Bm, L, D]
         upd_V = torch.einsum('mt,tld->mld', A, V_c)
         fresh = (self.macro_cnt <= 0).view(-1, 1, 1)
-        self.macro_K = torch.where(fresh, upd_K, (1 - alpha) * self.macro_K + alpha * upd_K)
-        self.macro_V = torch.where(fresh, upd_V, (1 - alpha) * self.macro_V + alpha * upd_V)
+        # A fresh voxel takes the MEAN of its assigned tokens, not the sum: with A normalised
+        # per token, a voxel receiving ~3.5k tokens got upd_K = sum -> |macro_K| ~3861 (vs a
+        # token norm ~6.5), which hijacked softmax (retrieved mass 75-84%). Divide by the
+        # per-voxel token count.
+        n_tok = A.sum(dim=1).clamp(min=eps).view(-1, 1, 1)
+        self.macro_K = torch.where(fresh, upd_K / n_tok, (1 - alpha) * self.macro_K + alpha * upd_K)
+        self.macro_V = torch.where(fresh, upd_V / n_tok, (1 - alpha) * self.macro_V + alpha * upd_V)
         if pos_c is not None:
             upd_pos = torch.einsum('mt,td->md', A, pos_c)  # [Bm,3]
             self.macro_pos = (1 - alpha) * self.macro_pos + alpha * upd_pos

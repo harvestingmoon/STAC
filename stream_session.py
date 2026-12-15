@@ -193,7 +193,9 @@ class StreamSession:
         time_start = torch.cuda.Event(enable_timing=True)
         time_end = torch.cuda.Event(enable_timing=True)
         time_start.record()
-        pose_tokens = agg_token_lists[-1][:, :, 0].detach()
+        # .clone(): a detached view keeps the whole 27.9 MiB last-layer concat alive per chunk
+        # (+6.8 MB/frame retained VRAM). Copy the tiny slice instead.
+        pose_tokens = agg_token_lists[-1][:, :, 0].detach().clone()
         self.pose_tokens_list.append(pose_tokens)
         pose_token_cache = torch.cat(self.pose_tokens_list, dim=1)
         with torch.amp.autocast("cuda", enabled=False):

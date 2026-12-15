@@ -179,6 +179,7 @@ class CausalVGGT(nn.Module, PyTorchModelHubMixin):
                   camera_head_kv_cache_list, aggregated_tokens_list, and timing.
         """
         camera_head_kv_cache_list = kwargs.pop("camera_head_kv_cache_list", None)
+        skip_depth_head = kwargs.pop("skip_depth_head", False)
         assert mode in ["causal", "full", "test"], "Mode must be 'causal', 'full', or 'test'."
         self.eval()
 
@@ -224,7 +225,7 @@ class CausalVGGT(nn.Module, PyTorchModelHubMixin):
                 predictions["world_points"] = pts3d
                 predictions["world_points_conf"] = pts3d_conf
 
-            if self.depth_head is not None and self.enable_depth:
+            if self.depth_head is not None and self.enable_depth and not skip_depth_head:
                 if debug_time:
                     time_start.record()
                 depth, depth_conf = self.depth_head(

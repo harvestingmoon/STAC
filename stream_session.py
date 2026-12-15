@@ -78,7 +78,7 @@ class StreamSession:
         self.camera_head_kv_cache_depth = model.camera_head.trunk_depth if model.camera_head is not None else 0
         self.camera_head_iterations = 4 if model.camera_head is not None else 0
         self.cam_cache_update = cam_cache_update
-        self.pose_tokens_list = []
+        self.pose_token_buf = None; self.pose_token_n = 0
         # Prediction keys to track, where the element of prediction shape like [B, S, ...]
         self.predictions_keys = ["pose_enc", "world_points", "world_points_conf", "depth", "depth_conf", "images"]
 
@@ -88,7 +88,7 @@ class StreamSession:
     def init(self):
         self._processed_frames = 0
         self.predictions = {k: [] for k in self.predictions_keys}
-        self.pose_tokens_list = []
+        self.pose_token_buf = None; self.pose_token_n = 0
         self.benchmark_metrics = {}
         self.stats = {}
 
@@ -96,7 +96,7 @@ class StreamSession:
         self._clear_predictions()
         self.model.aggregator.clear_kv_mgr()
         torch.cuda.empty_cache()
-        self.pose_tokens_list = []
+        self.pose_token_buf = None; self.pose_token_n = 0
         self._processed_frames = 0
         self.benchmark_metrics = {}
         self.stats = {}
@@ -133,6 +133,8 @@ class StreamSession:
                 if isinstance(self.predictions[key], torch.Tensor):
                     all_predictions[key] = self.predictions[key].to(device=device)
                     continue
+                if len(self.predictions[key]) == 0:
+                    continue  # key not emitted by this mode (e.g. depth_head skipped)
                 if self._processed_frames != len(self.predictions[key]):
                     raise ValueError(f"Processed frames {self._processed_frames} != stored predictions {len(self.predictions[key])} for key {key}")
                 if isinstance(self.predictions[key][0], torch.Tensor):
@@ -196,8 +198,17 @@ class StreamSession:
         # .clone(): a detached view keeps the whole 27.9 MiB last-layer concat alive per chunk
         # (+6.8 MB/frame retained VRAM). Copy the tiny slice instead.
         pose_tokens = agg_token_lists[-1][:, :, 0].detach().clone()
-        self.pose_tokens_list.append(pose_tokens)
-        pose_token_cache = torch.cat(self.pose_tokens_list, dim=1)
+        # Preallocated buffer with geometric growth: avoids O(N) torch.cat per chunk.
+        n_new = pose_tokens.shape[1]
+        if self.pose_token_buf is None or self.pose_token_n + n_new > self.pose_token_buf.shape[1]:
+            cap = max(64, self.pose_token_n * 2, self.pose_token_n + n_new)
+            buf = pose_tokens.new_empty((pose_tokens.shape[0], cap, pose_tokens.shape[2]))
+            if self.pose_token_n:
+                buf[:, :self.pose_token_n].copy_(self.pose_token_buf[:, :self.pose_token_n])
+            self.pose_token_buf = buf
+        self.pose_token_buf[:, self.pose_token_n:self.pose_token_n + n_new].copy_(pose_tokens)
+        self.pose_token_n += n_new
+        pose_token_cache = self.pose_token_buf[:, :self.pose_token_n]
         with torch.amp.autocast("cuda", enabled=False):
             pose_enc_list, _ = self.model.camera_head.inference(                                            
                     aggregated_tokens_list=None,
@@ -264,6 +275,7 @@ class StreamSession:
                  **kwargs
                     ) -> dict:
         self.clear()
+        skip_depth_head = kwargs.get("skip_depth_head", False)
         # [S, 3, H, W]
         num_frames = images.shape[0]
         device = kwargs.get("device", self.device)
@@ -471,6 +483,7 @@ class StreamSession:
                             streaming=True,
                             is_anchor_exist=frame_idx==0,
                             timing=debug_timing,
+                            skip_depth_head=skip_depth_head,
                         )
                         timing = outputs.get("timing", {})
                         if not self.cam_cache_update and self.model.camera_head is not None:
@@ -535,7 +548,9 @@ class StreamSession:
                         self.pushback_prediction(outputs)
                         self._update_benchmark(timing)
 
-                        kvcache_info = self.model.aggregator.get_kv_mgr_info()
+                        # kvcache_info = self.model.aggregator.get_kv_mgr_info()  # dead: never read
+                        # in this branch, and it does a .cpu().numpy() of token indices every
+                        # chunk (~4.1 ms/frame, 7% of the loop). Removed.
                         merger_stat = kv_manager.get_merger_info()
                         merger_stat["frame_idx"] = frame_idx
                         total_time = 0.0

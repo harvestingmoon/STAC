@@ -35,6 +35,9 @@ class KVManager:
                  device: Optional[torch.device] = None,  
                  debug: bool = False,
                  gpu_limit: int = 250,
+                 paged_kv: bool = False,
+                 paged_page_size: int = 256,
+                 paged_hbm_pages: Optional[int] = None,
                  **kwargs
                  ):
         
@@ -121,6 +124,18 @@ class KVManager:
         self._offset_hot_cpu = None
         self.use_cpu = False
 
+        self.paged_kv = bool(paged_kv)
+        self._paged_page_size = int(paged_page_size)
+        self._paged_hbm_pages = paged_hbm_pages
+        self._paged_store = None
+        # Paged store backs the base KVManager append/decode/prune path only;
+        # subclasses overriding those methods keep their own storage untouched.
+        self._paged_active = (self.paged_kv
+                              and type(self).append_kv is KVManager.append_kv
+                              and type(self).decode_sparse_attn is KVManager.decode_sparse_attn)
+        if self.paged_kv and not self._paged_active:
+            warnings.warn("paged_kv=True ignored: subclass overrides append_kv/decode_sparse_attn.")
+
         if type(self) is KVManager:
             self._log_registration()
 
@@ -160,6 +175,24 @@ class KVManager:
     #----- Reset / Free -----#
     def reset(self):
         self._processed_frames = 0
+        if self._paged_active:
+            from .paged_kv import PagedKVStore
+            self.key_cache_hot = None
+            self.value_cache_hot = None
+            self.key_cache_hot_cpu = None
+            self.value_cache_hot_cpu = None
+            self._token_indices_hot = torch.full(
+                (self._L_eff, self.num_heads, self.reserved_buffer_token_size), -1,
+                dtype=torch.long, device=self.device)
+            self._offset_hot = [0] * self._L_eff
+            self._offset_hot_cpu = [0] * self._L_eff
+            self.use_cpu = False
+            cap = self.reserved_buffer_token_size + self.reserved_buffer_token_size_cpu
+            self._paged_store = PagedKVStore(
+                self._L_eff, self.num_heads, self.head_dim, capacity_tokens=cap,
+                dtype=self.dtype, device=self.device,
+                page_size=self._paged_page_size, hbm_pages=self._paged_hbm_pages)
+            return
         # per-layer [H, 0] LongTensor, initialize with -1
         self.key_cache_hot = torch.empty(self._L_eff, self.num_heads, self.reserved_buffer_token_size, self.head_dim,
                                     dtype=self.dtype, device=self.device)
@@ -172,6 +205,22 @@ class KVManager:
         self._offset_hot_cpu = [0] * self._L_eff
     
     def free(self):
+        if self._paged_active:
+            self._processed_frames = 0
+            self._paged_store = None
+            self.key_cache_hot = None
+            self.value_cache_hot = None
+            self._token_indices_hot = None
+            self._offset_hot = None
+            self.key_cache_hot_cpu = None
+            self.value_cache_hot_cpu = None
+            self._offset_hot_cpu = None
+            gc.collect()
+            if isinstance(self.device, torch.device) and self.device.type == "cuda":
+                with torch.cuda.device(self.device):
+                    torch.cuda.synchronize(self.device)
+                    torch.cuda.empty_cache()
+            return
         # 1) Clear metadata
         self._processed_frames = 0
         # 2) Clear caches
@@ -208,6 +257,17 @@ class KVManager:
         assert T % self.token_per_f == 0, "T must be a multiple of token_per_frame in prefill()."
         # Fill K, V
         self.reset()
+        if self._paged_active:
+            slot_idx = self._to_slot(layer_idx, strict=True)
+            self._paged_store.append_kv(key_states, value_states, slot_idx)
+            self._offset_hot[slot_idx] = T
+            attn_output = self.decode_sparse_attn(query_states, layer_idx)
+            Fn = T // self.token_per_f
+            self._processed_frames = Fn
+            self._token_indices_hot[slot_idx, :, :T].copy_(
+                torch.arange(Fn, device=self.device).unsqueeze(1) * self.token_per_f
+                + torch.arange(self.token_per_f, device=self.device).unsqueeze(0))
+            return attn_output
         slot_idx = self._to_slot(layer_idx, strict=True)
         self.key_cache_hot[slot_idx, :, :T, :].copy_(key_states[0])
         self.value_cache_hot[slot_idx, :, :T, :].copy_(value_states[0])
@@ -236,6 +296,21 @@ class KVManager:
         assert new_T % self.token_per_f == 0, "T_new must be a multiple of token_per_frame in append_kv()."
 
         slot_idx = self._to_slot(layer_idx, strict=True)
+
+        if self._paged_active:
+            self._paged_store.append_kv(key_states, value_states, slot_idx)
+            old_T = self._offset_hot[slot_idx]
+            self._offset_hot[slot_idx] = old_T + new_T
+            F_new = new_T // self.token_per_f
+            base = torch.arange(self._processed_frames,
+                                self._processed_frames + F_new,
+                                device=self.device).unsqueeze(1) * self.token_per_f
+            offsets = torch.arange(self.token_per_f, device=self.device).unsqueeze(0)
+            new_token_indices = (base + offsets).reshape(-1).expand(H, -1)
+            self._token_indices_hot[slot_idx, :, old_T:old_T + new_T].copy_(new_token_indices)
+            if slot_idx == self._L_eff - 1:
+                self._processed_frames += F_new
+            return
 
         old_T_gpu = self._offset_hot[slot_idx]
         gpu_cap = self.reserved_buffer_token_size
@@ -321,6 +396,18 @@ class KVManager:
 
 
         slot_idx = self._to_slot(layer_idx, strict=True)
+
+        if self._paged_active:
+            T = self._offset_hot[slot_idx]
+            next_slot = slot_idx + 1 if slot_idx + 1 < self._L_eff else None
+            # Match the non-paged scratch strides (slice of key_cache_hot is
+            # strided; the CPU-cat path is contiguous) so attention kernels see
+            # identical layouts and outputs stay bitwise identical.
+            stride_cap = (self.reserved_buffer_token_size
+                          if T <= self.reserved_buffer_token_size else None)
+            return self._paged_store.decode_sparse_attn(
+                query_states, slot_idx, T=T, prefetch_layer=next_slot,
+                stride_tokens=stride_cap)
 
         T_gpu = self._offset_hot[slot_idx]
         T_cpu = self._offset_hot_cpu[slot_idx]
@@ -417,6 +504,13 @@ class KVManager:
         Parallel gather version; no per-head loop.
         """
         H, Tprime = keep_idx_h.shape
+        if self._paged_active:
+            self._paged_store.compact(slot_idx, keep_idx_h)
+            TI = self._token_indices_hot[slot_idx]
+            TI[:, :Tprime].copy_(torch.gather(TI, 1, keep_idx_h))
+            TI[:, Tprime:].fill_(-1)
+            self._offset_hot[slot_idx] = Tprime
+            return
         K = self.key_cache_hot[slot_idx]          # [H, T, D]
         V = self.value_cache_hot[slot_idx]        # [H, T, D]
         TI = self._token_indices_hot[slot_idx]    # [H, T]
@@ -469,6 +563,14 @@ class KVManager:
             key_cache_hot: [L_eff, H, T', D]
             value_cache_hot: [L_eff, H, T', D]
         """
+        if self._paged_active:
+            T = min(self._offset_hot) if self._offset_hot else 0
+            ks, vs = [], []
+            for s in range(self._L_eff):
+                k, v = self._paged_store.read_kv(s, T=T)
+                ks.append(k.cpu())
+                vs.append(v.cpu())
+            return torch.stack(ks, 0), torch.stack(vs, 0)
         return self.key_cache_hot.clone().cpu(), self.value_cache_hot.clone().cpu()
 
     def get_offset(self) -> List[int]:
@@ -489,6 +591,12 @@ class KVManager:
         """
         Get CPU cache memory usage (used MB, allocated MB). Returns (0, 0) when not using CPU offload.
         """
+        if self._paged_active:
+            elem_bytes = torch.finfo(self.dtype).bits // 8
+            pb = 2 * self.num_heads * self.head_dim * elem_bytes
+            used = sum(self._paged_store._len) * pb / (1024.0 ** 2)
+            alloc = self._L_eff * self._paged_store.capacity_tokens * pb / (1024.0 ** 2)
+            return used, alloc
         if not getattr(self, "use_cpu", False) or getattr(self, "_offset_hot_cpu", None) is None:
             return 0.0, 0.0
         usage = 0.0
@@ -506,6 +614,12 @@ class KVManager:
         """
         Get the GPU cache memory usage (used MB, allocated MB) for each layer.
         """
+        if self._paged_active:
+            st = self._paged_store.stats()
+            page_b = (2 * self.num_heads * self._paged_store.page_size
+                      * self.head_dim * (torch.finfo(self.dtype).bits // 8))
+            return (st["pages_resident"] * page_b / (1024.0 ** 2),
+                    self._paged_store.hbm_pages * page_b / (1024.0 ** 2))
         usage = 0.0
         alloc = 0.0
         for l in range(self._L_eff):
@@ -521,10 +635,13 @@ class KVManager:
         used, alloc = self.get_memory_usage()
         cpu_used, cpu_alloc = self.get_cpu_memory_usage()
         total_usage = used + cpu_used
-        return {
+        out = {
             "total_usage": total_usage,
             "total_alloc": alloc + cpu_alloc,
             "temporal_cache_usage": used,
             "temporal_cache_alloc": alloc,
             "spatial_cache_usage": 0.0,
         }
+        if self._paged_active:
+            out["paged"] = self._paged_store.stats()
+        return out

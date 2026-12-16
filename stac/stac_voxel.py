@@ -33,6 +33,8 @@ class STACVoxelKV(HeavyHittersKV):
       5) retrieve_kv(all layers): retrieve pivots from VoxelKVStore by per-layer voxel importance (per-voxel quota and global cap configurable), write to merge cache for next attention
     """
 
+    PAGED_KV_SUPPORTED = True   # STACVoxelKV wires the PagedKVStore read path
+
     def __init__(
         self,
         *args,
@@ -218,8 +220,11 @@ class STACVoxelKV(HeavyHittersKV):
         slot_idx = self._to_slot(layer_idx)
         # === hot ===
         T_main = self._offset_hot[slot_idx]
-        K_main = self.key_cache_hot[slot_idx][:, :T_main, :]
-        V_main = self.value_cache_hot[slot_idx][:, :T_main, :]
+        if getattr(self, '_paged_active', False):
+            K_main, V_main = self._paged_store.read_kv(slot_idx, T=T_main)
+        else:
+            K_main = self.key_cache_hot[slot_idx][:, :T_main, :]
+            V_main = self.value_cache_hot[slot_idx][:, :T_main, :]
 
         # === merge ===
         if self._voxelize_list[slot_idx]:
@@ -433,8 +438,16 @@ class STACVoxelKV(HeavyHittersKV):
             torch.cuda.synchronize()
             a0, r0 = _gpu_mem_mb()
 
-        Kh = self.key_cache_hot[:,:, :T, :]  # [L,H,T,D]
-        Vh = self.value_cache_hot[:,:, :T, :]  # [L,H,T,D]
+        if getattr(self, '_paged_active', False):
+            _kh, _vh = [], []
+            for _s in range(self._L_eff):
+                _k, _v = self._paged_store.read_kv(_s, T=self._offset_hot[_s])
+                _kh.append(_k); _vh.append(_v)
+            Kh = torch.stack(_kh, 0)  # [L,H,T,D]
+            Vh = torch.stack(_vh, 0)  # [L,H,T,D]
+        else:
+            Kh = self.key_cache_hot[:,:, :T, :]  # [L,H,T,D]
+            Vh = self.value_cache_hot[:,:, :T, :]  # [L,H,T,D]
         Sh = self._scores_hot[:,:, :T]  # [L,H,T]
         Ih = self._token_indices_hot[:,:, :T].to(self.device)  
         VXh = self._token_voxel_indices[:,:, :T].to(self.device)  # [L,H,T] int32
@@ -522,7 +535,7 @@ class STACVoxelKV(HeavyHittersKV):
             vs = self._vstore
             over_mb = (_tensor_mb(vs.K_over) + _tensor_mb(vs.V_over)
                        + _tensor_mb(vs.S_over) + _tensor_mb(vs.rows_over))
-            kv_hot_mb = (_tensor_mb(self.key_cache_hot) + _tensor_mb(self.value_cache_hot))
+            kv_hot_mb = 0.0 if getattr(self, '_paged_active', False) else (_tensor_mb(self.key_cache_hot) + _tensor_mb(self.value_cache_hot))
 
             # Detailed breakdown of "other" memory
             vm = self._vm
@@ -609,8 +622,11 @@ class STACVoxelKV(HeavyHittersKV):
             return
 
         # current visible K/V/I/VX in hot
-        K = self.key_cache_hot[slot_idx,:, :T, :]
-        V = self.value_cache_hot[slot_idx,:, :T, :]
+        if getattr(self, '_paged_active', False):
+            K, V = self._paged_store.read_kv(slot_idx, T=T)
+        else:
+            K = self.key_cache_hot[slot_idx,:, :T, :]
+            V = self.value_cache_hot[slot_idx,:, :T, :]
         S = self._scores_hot[slot_idx,:, :T]
         I_mat = self._token_indices_hot[slot_idx,:, :T].to(device)
         VX = self._token_voxel_indices[slot_idx,:, :T].to(device)  # [H,T] int32
@@ -931,7 +947,7 @@ class STACVoxelKV(HeavyHittersKV):
         total_alloc = (temporal_cache_alloc + spatial_cache_usage + 
                        voxel_buffer_alloc + voxel_pivot_alloc)
         
-        return {
+        out = {
             # Component breakdown
             "pinned_memory": pinned_memory,
             "window_memory": window_memory,
@@ -950,6 +966,9 @@ class STACVoxelKV(HeavyHittersKV):
             "total_usage": total_usage,
             "total_alloc": total_alloc,
         }
+        if getattr(self, "_paged_active", False) and self._paged_store is not None:
+            out["paged"] = self._paged_store.stats()
+        return out
     
     def get_memory_usage(self) -> Tuple[float, float]:
         usage_hot, alloc_hot = super().get_memory_usage()

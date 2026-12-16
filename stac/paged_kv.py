@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 class PagedKVStore:
     def __init__(self, num_layers: int, num_heads: int, head_dim: int,
                  capacity_tokens: int, dtype: torch.dtype = torch.bfloat16,
-                 device=None, page_size: int = 256, hbm_pages=None):
+                 device=None, page_size: int = 256, hbm_pages=None,
+                 gpu_only: bool = False):
         self.num_layers = int(num_layers)
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
@@ -34,6 +35,7 @@ class PagedKVStore:
         assert self.page_size > 0
         self.elem_bytes = torch.finfo(dtype).bits // 8
         self._is_cuda = self.device.type == "cuda"
+        self.gpu_only = bool(gpu_only)
 
         self.pages_per_layer = (self.capacity_tokens + self.page_size - 1) // self.page_size
         if hbm_pages is None:
@@ -214,16 +216,19 @@ class PagedKVStore:
             raise RuntimeError(
                 f"PagedKVStore overflow layer={layer_idx}: {end} > {self.capacity_tokens}")
 
-        self._ensure_host(layer_idx)
-        kh = self._k_host[layer_idx]
-        vh = self._v_host[layer_idx]
-        kh[:, start:end, :].copy_(k, non_blocking=self._is_cuda)
-        vh[:, start:end, :].copy_(v, non_blocking=self._is_cuda)
-        self.bytes_copied += self._page_bytes(T_new)
-        if self._is_cuda:
-            ev = torch.cuda.Event()
-            ev.record(torch.cuda.current_stream(self.device))
-            self._write_event[layer_idx] = ev
+        if not self.gpu_only:
+            self._ensure_host(layer_idx)
+            kh = self._k_host[layer_idx]
+            vh = self._v_host[layer_idx]
+            kh[:, start:end, :].copy_(k, non_blocking=self._is_cuda)
+            vh[:, start:end, :].copy_(v, non_blocking=self._is_cuda)
+            self.bytes_copied += self._page_bytes(T_new)
+            if self._is_cuda:
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream(self.device))
+                self._write_event[layer_idx] = ev
+        else:
+            kh = vh = None
 
         ps = self.page_size
         p0, p1 = start // ps, (end - 1) // ps
@@ -236,10 +241,16 @@ class PagedKVStore:
                 slot = table[p]
                 off = tok_s - p * ps
                 n = tok_e - tok_s
-                self.k_pool[slot, :, off:off + n, :].copy_(
-                    kh[:, tok_s:tok_e, :], non_blocking=self._is_cuda)
-                self.v_pool[slot, :, off:off + n, :].copy_(
-                    vh[:, tok_s:tok_e, :], non_blocking=self._is_cuda)
+                if self.gpu_only:
+                    self.k_pool[slot, :, off:off + n, :].copy_(
+                        k[:, tok_s - start:tok_e - start, :], non_blocking=self._is_cuda)
+                    self.v_pool[slot, :, off:off + n, :].copy_(
+                        v[:, tok_s - start:tok_e - start, :], non_blocking=self._is_cuda)
+                else:
+                    self.k_pool[slot, :, off:off + n, :].copy_(
+                        kh[:, tok_s:tok_e, :], non_blocking=self._is_cuda)
+                    self.v_pool[slot, :, off:off + n, :].copy_(
+                        vh[:, tok_s:tok_e, :], non_blocking=self._is_cuda)
                 self._lru.move_to_end(key)
             elif self._free_slots:
                 # "if room": only place into a free slot on the write path.
@@ -251,10 +262,17 @@ class PagedKVStore:
                 # already hold older tokens in host).
                 page_start = p * ps
                 n = tok_e - page_start
-                self.k_pool[slot, :, :n, :].copy_(
-                    kh[:, page_start:tok_e, :], non_blocking=self._is_cuda)
-                self.v_pool[slot, :, :n, :].copy_(
-                    vh[:, page_start:tok_e, :], non_blocking=self._is_cuda)
+                if self.gpu_only:
+                    # new page: its content is the new tokens [page_start, tok_e)
+                    self.k_pool[slot, :, :n, :].copy_(
+                        k[:, page_start - start:tok_e - start, :], non_blocking=self._is_cuda)
+                    self.v_pool[slot, :, :n, :].copy_(
+                        v[:, page_start - start:tok_e - start, :], non_blocking=self._is_cuda)
+                else:
+                    self.k_pool[slot, :, :n, :].copy_(
+                        kh[:, page_start:tok_e, :], non_blocking=self._is_cuda)
+                    self.v_pool[slot, :, :n, :].copy_(
+                        vh[:, page_start:tok_e, :], non_blocking=self._is_cuda)
         self._len[layer_idx] = end
 
     # ---- prefetch hook ----

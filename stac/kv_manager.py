@@ -38,6 +38,7 @@ class KVManager:
                  paged_kv: bool = False,
                  paged_page_size: int = 256,
                  paged_hbm_pages: Optional[int] = None,
+                 paged_gpu_only: bool = False,
                  **kwargs
                  ):
         
@@ -127,12 +128,14 @@ class KVManager:
         self.paged_kv = bool(paged_kv)
         self._paged_page_size = int(paged_page_size)
         self._paged_hbm_pages = paged_hbm_pages
+        self._paged_gpu_only = bool(paged_gpu_only)
         self._paged_store = None
         # Paged store backs the base KVManager append/decode/prune path only;
         # subclasses overriding those methods keep their own storage untouched.
-        self._paged_active = (self.paged_kv
-                              and type(self).append_kv is KVManager.append_kv
-                              and type(self).decode_sparse_attn is KVManager.decode_sparse_attn)
+        self._paged_active = bool(self.paged_kv and (
+            (type(self).append_kv is KVManager.append_kv
+             and type(self).decode_sparse_attn is KVManager.decode_sparse_attn)
+            or getattr(type(self), 'PAGED_KV_SUPPORTED', False)))
         if self.paged_kv and not self._paged_active:
             warnings.warn("paged_kv=True ignored: subclass overrides append_kv/decode_sparse_attn.")
 
@@ -191,7 +194,8 @@ class KVManager:
             self._paged_store = PagedKVStore(
                 self._L_eff, self.num_heads, self.head_dim, capacity_tokens=cap,
                 dtype=self.dtype, device=self.device,
-                page_size=self._paged_page_size, hbm_pages=self._paged_hbm_pages)
+                page_size=self._paged_page_size, hbm_pages=self._paged_hbm_pages,
+                gpu_only=self._paged_gpu_only)
             return
         # per-layer [H, 0] LongTensor, initialize with -1
         self.key_cache_hot = torch.empty(self._L_eff, self.num_heads, self.reserved_buffer_token_size, self.head_dim,

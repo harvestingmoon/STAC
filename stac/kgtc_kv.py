@@ -121,8 +121,16 @@ class KGTCVoxelKV(VoCacheVoxelKV):
         if T_d == 0:
             return super()._pool_drops_vectorized_parallel(keep_idx_lh)
 
-        Kh = self.key_cache_hot[:, :, :T, :]
-        Vh = self.value_cache_hot[:, :, :T, :]
+        if getattr(self, '_paged_active', False):
+            _kh, _vh = [], []
+            for _s in range(self._L_eff):
+                _k, _v = self._paged_store.read_kv(_s, T=self._offset_hot[_s])
+                _kh.append(_k); _vh.append(_v)
+            Kh = torch.stack(_kh, 0)
+            Vh = torch.stack(_vh, 0)
+        else:
+            Kh = self.key_cache_hot[:, :, :T, :]
+            Vh = self.value_cache_hot[:, :, :T, :]
         Sh = self._scores_hot[:, :, :T]
         Ih = self._token_indices_hot[:, :, :T].to(self.device)
         VXh = self._token_voxel_indices[:, :, :T].to(self.device)

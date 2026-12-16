@@ -355,6 +355,29 @@ class HeavyHittersKV(KVManager):
 
     @torch.no_grad()
     def _apply_keep_and_compact_parallel(self, keep_idx_lh: torch.Tensor) -> bool:
+        if getattr(self, '_paged_active', False):
+            L, H, Tprime = keep_idx_lh.shape
+            T_live = self._offset_hot[0]
+            for slot in range(L):
+                self._paged_store.compact(slot, keep_idx_lh[slot])
+            TI = self._token_indices_hot[:L, :, :T_live]
+            S = self._scores_hot[:L, :, :T_live]
+            SC = self._scores_hot_count[:L, :, :T_live]
+            TI_sel = torch.gather(TI, 2, keep_idx_lh)
+            S_sel = torch.gather(S, 2, keep_idx_lh)
+            SC_sel = torch.gather(SC, 2, keep_idx_lh)
+            self._token_indices_hot[:L, :, :Tprime].copy_(TI_sel)
+            self._scores_hot[:L, :, :Tprime].copy_(S_sel)
+            self._scores_hot_count[:L, :, :Tprime].copy_(SC_sel)
+            if Tprime < self.reserved_buffer_token_size:
+                self._token_indices_hot[:L, :, Tprime:].fill_(-1)
+                self._scores_hot[:L, :, Tprime:].zero_()
+                self._scores_hot_count[:L, :, Tprime:].fill_(0.0)
+            for slot in range(L):
+                self._offset_hot[slot] = Tprime
+                self._last_score_offset[slot] = min(self._last_score_offset[slot], Tprime)
+            return True
+
         """
         Parallel compact for all slots.
 
@@ -527,6 +550,17 @@ class HeavyHittersKV(KVManager):
         Parallel gather version; no per-head loop.
         """
         H, Tprime = keep_idx_h.shape
+        if getattr(self, '_paged_active', False):
+            self._paged_store.compact(slot_idx, keep_idx_h)
+            TI = self._token_indices_hot[slot_idx]
+            S = self._scores_hot[slot_idx]
+            SC = self._scores_hot_count[slot_idx]
+            TI[:, :Tprime].copy_(torch.gather(TI, 1, keep_idx_h)); TI[:, Tprime:].fill_(-1)
+            S[:, :Tprime].copy_(torch.gather(S, 1, keep_idx_h)); S[:, Tprime:].zero_()
+            SC[:, :Tprime].copy_(torch.gather(SC, 1, keep_idx_h)); SC[:, Tprime:].fill_(0.0)
+            self._offset_hot[slot_idx] = Tprime
+            self._last_score_offset[slot_idx] = min(self._last_score_offset[slot_idx], Tprime)
+            return
         K = self.key_cache_hot[slot_idx]          # [H, T, D]
         V = self.value_cache_hot[slot_idx]        # [H, T, D]
         TI = self._token_indices_hot[slot_idx]    # [H, T]
